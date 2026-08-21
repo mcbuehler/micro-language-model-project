@@ -1,5 +1,7 @@
 # Micro Language Models Enable Instant Responses
-This is the official repo of our paper **Micro Language Models Enable Instant Responses**.
+
+# 🎉 We have been accepted to EMNLP 2026 main conference!
+This is the official repo for our paper **Micro Language Models Enable Instant Responses**.
 
 For more information, please refer to our [paper](https://arxiv.org/abs/2604.19642).
 
