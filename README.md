@@ -91,12 +91,10 @@ The backend first runs local decoding until it reaches at least 8 words. It then
 If you use this codebase, or our idea inspires your work, welcome cite:
 
 ```bibtex
-@misc{cheng2026microlanguagemodelsenable,
-      title={Micro Language Models Enable Instant Responses}, 
-      author={Wen Cheng and Tuochao Chen and Karim Helwani and Sriram Srinivasan and Luke Zettlemoyer and Shyamnath Gollakota},
-      year={2026},
-      eprint={2604.19642},
-      archivePrefix={arXiv},
-      primaryClass={cs.CL},
-      url={https://arxiv.org/abs/2604.19642}, 
+@inproceedings{cheng2026micro,
+  title={Micro Language Models Enable Instant Responses},
+  author={Cheng, Wen and Chen, Tuochao and Helwani, Karim and Srinivasan, Sriram and Zettlemoyer, Luke and Gollakota, Shyamnath},
+  booktitle={Proceedings of the 2026 Conference on Empirical Methods in Natural Language Processing},
+  pages={3240--3264},
+  year={2026}
 }
