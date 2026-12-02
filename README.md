@@ -49,6 +49,7 @@ Then edit `.env` and fill in:
 - `SWEN_CKPT`
 - `SWEN_TOKENIZER`
 - `OPENAI_API_KEY`
+- `GRADIUM_API_KEY` (voice output via [Gradium](https://gradium.ai) TTS)
 
 Load environment variables:
 
@@ -61,7 +62,7 @@ export $(grep -v '^#' .env | xargs)
 From the repo root where `model/model_swen.py` is importable:
 
 ```bash
-uvicorn backend.app:app --host 127.0.0.1 --port 8000 --reload
+uvicorn backend.app:app --host 127.0.0.1 --port 8888 --reload
 ```
 
 ## Run frontend
@@ -70,13 +71,13 @@ In another terminal:
 
 ```bash
 cd frontend
-python -m http.server 3000
+python -m http.server 3001
 ```
 
 Open:
 
 ```text
-http://127.0.0.1:3000
+http://127.0.0.1:3001
 ```
 
 ## How the continuation works
@@ -85,6 +86,22 @@ The backend first runs local decoding until it reaches at least 8 words. It then
 
 - shows that prefix immediately in the UI
 - asks the model on the cloud to **continue after that prefix without repeating it**
+
+## Voice output
+
+Every answer is spoken through one Gradium TTS websocket session. The backend sends each
+local word to Gradium as soon as it is complete, then appends the cloud model's words to the
+same session, so the voice continues without a seam at the handoff. Audio is streamed to the
+browser as 48 kHz PCM inside the SSE stream and scheduled gaplessly with Web Audio. The debug
+console in the UI logs timings for each stage (time to first audio, cloud latency, audio underruns).
+
+While the answer's audio is being prepared, the browser immediately plays a short gap filler
+("Hmmm.", `demo/frontend/filler.wav`), rendered once with the same voice. To regenerate it after
+changing the voice, or with different text, run from `demo/`:
+
+```bash
+python make_filler.py "Hmmm."
+```
 
 
 # Citation

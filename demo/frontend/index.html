@@ -25,6 +25,7 @@
       border: 0; border-radius: 12px; padding: 12px 18px; font-size: 15px; font-weight: 600;
       background: #5b8cff; color: white; cursor: pointer;
     }
+    button.stop { background: #e5484d; }
     button:disabled { opacity: 0.6; cursor: not-allowed; }
     .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
     .pill {
@@ -38,6 +39,14 @@
     .cloud { color: #f8fafc; }
     .muted { color: #8b9abb; }
     .err { color: #fca5a5; }
+    .console {
+      background: #05080f; border: 1px solid #1c2640; border-radius: 12px; padding: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px;
+      line-height: 1.55; color: #9be7a5; height: 260px; overflow-y: auto; white-space: pre-wrap;
+    }
+    .console .srv { color: #9be7a5; }
+    .console .cli { color: #fcd38d; }
+    .console .warn { color: #fca5a5; }
     .label { font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: #8b9abb; margin-bottom: 10px; }
   </style>
 </head>
@@ -51,6 +60,7 @@
       <textarea id="input" placeholder="Ask something..."></textarea>
       <div class="row" style="margin-top:12px;">
         <button id="sendBtn">Generate</button>
+        <button id="stopBtn" class="stop" disabled>Stop</button>
         <div class="pill" id="status">Idle</div>
       </div>
     </div>
@@ -66,15 +76,23 @@
         <div class="pill">Local first token: <strong id="ftt">-</strong></div>
         <div class="pill">Cloud model: <strong id="cloudModel">-</strong></div>
         <div class="pill">Cloud latency: <strong id="cloudLatency">-</strong></div>
+        <div class="pill">First audio played: <strong id="firstAudio">-</strong></div>
       </div>
       <div id="error" class="err" style="margin-top:12px;"></div>
       <div id="rawLocal" class="muted" style="margin-top:12px;"></div>
+    </div>
+
+    <div class="card">
+      <div class="label">Debug console <span class="muted" style="text-transform:none;letter-spacing:0;">(srv = ms since backend received request, cli = ms since click)</span></div>
+      <div id="console" class="console"></div>
     </div>
   </div>
 
   <script>
     const inputEl = document.getElementById('input');
     const sendBtn = document.getElementById('sendBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    let abortCtl = null;
     const statusEl = document.getElementById('status');
     const prefixEl = document.getElementById('prefix');
     const cloudEl = document.getElementById('cloud');
@@ -83,6 +101,72 @@
     const cloudLatencyEl = document.getElementById('cloudLatency');
     const errorEl = document.getElementById('error');
     const rawLocalEl = document.getElementById('rawLocal');
+    const firstAudioEl = document.getElementById('firstAudio');
+    const consoleEl = document.getElementById('console');
+
+    const SAMPLE_RATE = 48000;  // Gradium "pcm": 48 kHz, 16-bit signed, mono
+    let audioCtx = null;
+    let nextTime = 0;
+
+    // Gap filler, pre-rendered with the same Gradium voice by make_filler.py; played right after the click.
+    let fillerBuf = null;
+    fetch('filler.wav')
+      .then((r) => r.arrayBuffer())
+      .then((data) => new OfflineAudioContext(1, 1, SAMPLE_RATE).decodeAudioData(data))
+      .then((buf) => { fillerBuf = buf; })
+      .catch((e) => console.warn('filler not loaded', e));
+    let chunks = 0;
+    let t0 = 0;
+
+    function clientMs() { return (performance.now() - t0).toFixed(1); }
+
+    function logLine(cls, tag, ms, text) {
+      const div = document.createElement('div');
+      div.className = cls;
+      div.textContent = `[${tag} ${String(ms).padStart(8)} ms] ${text}`;
+      consoleEl.appendChild(div);
+      consoleEl.scrollTop = consoleEl.scrollHeight;
+    }
+    const cliLog = (text, cls = 'cli') => logLine(cls, 'cli', clientMs(), text);
+
+    function playPcm(b64) {
+      if (!audioCtx) return;  // stopped
+      const bin = atob(b64);
+      const n = bin.length >> 1;
+      const buf = audioCtx.createBuffer(1, n, SAMPLE_RATE);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < n; i++) {
+        let v = bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8);
+        if (v >= 0x8000) v -= 0x10000;
+        ch[i] = v / 32768;
+      }
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioCtx.destination);
+
+      const now = audioCtx.currentTime;
+      if (chunks === 0 && fillerBuf) {
+        const ms = ((now - nextTime) * 1000).toFixed(0);
+        if (nextTime < now) cliLog(`audio: ${ms} ms gap between filler and answer`, 'warn');
+        else cliLog(`audio: answer queued ${-ms} ms before filler ends (no gap)`);
+      }
+      if (chunks > 0 && nextTime < now) {
+        cliLog(`audio underrun: ${((now - nextTime) * 1000).toFixed(0)} ms gap before chunk #${chunks + 1}`, 'warn');
+      }
+      const startAt = Math.max(nextTime, now + 0.02);
+      src.start(startAt);
+      nextTime = startAt + buf.duration;
+      chunks++;
+
+      if (chunks === 1) {
+        const delayMs = (startAt - now) * 1000;
+        setTimeout(() => {
+          firstAudioEl.textContent = `${clientMs()} ms`;
+          cliLog('audio: first chunk playing');
+        }, delayMs);
+        cliLog(`audio: first chunk received (${(buf.duration * 1000).toFixed(0)} ms of audio)`);
+      }
+    }
 
     function setStatus(text) { statusEl.textContent = text; }
 
@@ -91,6 +175,24 @@
       if (!message) return;
 
       sendBtn.disabled = true;
+      stopBtn.disabled = false;
+      abortCtl = new AbortController();
+      t0 = performance.now();
+      if (audioCtx) audioCtx.close();
+      audioCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
+      nextTime = 0;
+      chunks = 0;
+      consoleEl.textContent = '';
+      firstAudioEl.textContent = '-';
+      cliLog('request sent');
+      if (fillerBuf) {
+        const src = audioCtx.createBufferSource();
+        src.buffer = fillerBuf;
+        src.connect(audioCtx.destination);
+        src.start();
+        nextTime = audioCtx.currentTime + fillerBuf.duration;
+        cliLog(`filler playing (${(fillerBuf.duration * 1000).toFixed(0)} ms)`);
+      }
       prefixEl.textContent = '';
       cloudEl.textContent = '';
       errorEl.textContent = '';
@@ -99,16 +201,18 @@
       cloudLatencyEl.textContent = '-';
       setStatus('Starting...');
 
-      const resp = await fetch('http://127.0.0.1:8000/api/chat/stream', {
+      const resp = await fetch('http://127.0.0.1:8888/api/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message })
-      });
+        body: JSON.stringify({ message }),
+        signal: abortCtl.signal
+      }).catch(() => null);
+      if (!resp) { finish(); return; }
 
       if (!resp.ok || !resp.body) {
         const text = await resp.text();
         errorEl.textContent = text || 'Request failed';
-        sendBtn.disabled = false;
+        finish();
         setStatus('Failed');
         return;
       }
@@ -120,7 +224,7 @@
       setStatus('Streaming...');
 
       while (true) {
-        const { value, done } = await reader.read();
+        const { value, done } = await reader.read().catch(() => ({ done: true }));
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
 
@@ -138,12 +242,22 @@
           if (!data) continue;
           const payload = JSON.parse(data);
 
-          if (event === 'meta') {
+          if (event === 'audio') {
+            playPcm(payload.audio);
+          } else if (event === 'debug') {
+            logLine('srv', 'srv', payload.t_ms.toFixed(1), payload.msg);
+          } else if (event === 'local_delta') {
+            if (!prefixEl.textContent) cliLog('first local text shown');
+            prefixEl.textContent += payload.text;
+          } else if (event === 'meta') {
             fttEl.textContent = `${payload.first_token_ms} ms`;
             cloudModelEl.textContent = payload.cloud_model;
             rawLocalEl.textContent = `Local raw draft: ${payload.raw_local_text}`;
           } else if (event === 'local_prefix') {
             prefixEl.textContent = payload.text + ' ';
+          } else if (event === 'cloud_delta' && !cloudEl.textContent) {
+            cliLog('first cloud text shown');
+            cloudEl.textContent += payload.text;
           } else if (event === 'cloud_delta') {
             cloudEl.textContent += payload.text;
           } else if (event === 'done') {
@@ -151,15 +265,44 @@
             setStatus('Done');
           } else if (event === 'error') {
             errorEl.textContent = payload.message;
+            cliLog(`error: ${payload.message}`, 'warn');
             setStatus('Error');
           }
         }
       }
 
+      if (abortCtl.signal.aborted) return;
+      if (audioCtx && chunks) {
+        const remaining = Math.max(0, nextTime - audioCtx.currentTime);
+        cliLog(`stream closed; ${chunks} audio chunks, ${remaining.toFixed(1)} s of audio still queued`);
+        // Keep Stop enabled until the queued speech has finished playing.
+        const ctx = audioCtx;
+        setTimeout(() => { if (audioCtx === ctx) finish(); }, remaining * 1000);
+        sendBtn.disabled = false;
+      } else {
+        cliLog('stream closed');
+        finish();
+      }
+    }
+
+    function finish() {
       sendBtn.disabled = false;
+      stopBtn.disabled = true;
+    }
+
+    function stop() {
+      if (abortCtl) abortCtl.abort();  // closes the stream; backend cancels the Gradium session
+      if (audioCtx) {
+        audioCtx.close();
+        audioCtx = null;
+      }
+      cliLog('stopped by user', 'warn');
+      setStatus('Stopped');
+      finish();
     }
 
     sendBtn.addEventListener('click', generate);
+    stopBtn.addEventListener('click', stop);
     inputEl.addEventListener('keydown', (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') generate();
     });

@@ -13,7 +13,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from transformers import AutoTokenizer
-from openai import OpenAI
+from openai import AsyncOpenAI
+from websockets.asyncio.client import connect as ws_connect
 
 from model.model_swen import SwenConfig, SwenForCausalLM
 
@@ -47,6 +48,11 @@ class DemoConfig:
         "CLOUD_SYSTEM_PROMPT",
         "Continue the assistant reply naturally from the provided prefix. Do not repeat the prefix. Keep the tone coherent, directly answer the user, and produce a helpful continuation.",
     )
+    gradium_api_key: str = os.getenv("GRADIUM_API_KEY", "")
+    gradium_url: str = os.getenv("GRADIUM_TTS_URL", "wss://api.gradium.ai/api/speech/tts")
+    gradium_model: str = os.getenv("GRADIUM_MODEL", "default")
+    gradium_voice_id: str = os.getenv("GRADIUM_VOICE_ID", "Bla6SbVMczYnOhfK")
+    # Force Gradium to speak the local prefix right away instead of waiting for more context.
 
 
 CONFIG = DemoConfig()
@@ -152,7 +158,7 @@ def load_model_and_tokenizer():
     STATE["model"] = model
     STATE["tokenizer"] = tokenizer
     api_key = os.getenv("OPENAI_API_KEY")
-    STATE["openai"] = OpenAI(api_key=api_key) if api_key else None
+    STATE["openai"] = AsyncOpenAI(api_key=api_key) if api_key else None
     STATE["loaded"] = True
 
 
@@ -165,7 +171,7 @@ def startup_event():
 # Generation
 # -----------------------------
 @torch.no_grad()
-def generate_local_prefix(user_text: str):
+def generate_local_prefix(user_text: str, on_text=None):
     model = STATE["model"]
     tokenizer = STATE["tokenizer"]
     device = STATE["device"]
@@ -191,6 +197,8 @@ def generate_local_prefix(user_text: str):
         cur = torch.cat([cur, torch.tensor([[token]], device=device)], dim=1)
         decoded = tokenizer.decode(generated_ids, skip_special_tokens=True)
         last_text = decoded
+        if on_text is not None:
+            on_text(decoded)
 
         if count_words(decoded) >= CONFIG.prefix_words:
             break
@@ -222,13 +230,94 @@ def sse_event(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-async def stream_cloud_continuation(user_text: str, prefix_text: str) -> AsyncGenerator[str, None]:
+class WordChunker:
+    """Buffers streamed text and releases only complete (whitespace-terminated) words."""
+
+    def __init__(self):
+        self.buf = ""
+
+    def feed(self, text: str) -> List[str]:
+        self.buf += text
+        parts = self.buf.split()
+        if not parts:
+            return []
+        if self.buf[-1].isspace():
+            self.buf = ""
+            return parts
+        self.buf = parts[-1]
+        return parts[:-1]
+
+    def flush(self) -> List[str]:
+        parts = self.buf.split()
+        self.buf = ""
+        return parts
+
+
+class GradiumTTS:
+    """One Gradium TTS websocket session per answer; local and cloud words share it."""
+
+    def __init__(self, emit, log):
+        self.emit = emit
+        self.log = log
+        self.ws = None
+        self.reader: Optional[asyncio.Task] = None
+        self.words_sent = 0
+        self.first_audio = True
+
+    async def start(self):
+        if not CONFIG.gradium_api_key:
+            raise RuntimeError("GRADIUM_API_KEY is not configured on the server.")
+        await self.log("tts: connecting")
+        self.ws = await ws_connect(CONFIG.gradium_url, additional_headers={"x-api-key": CONFIG.gradium_api_key})
+        await self.ws.send(json.dumps({
+            "type": "setup",
+            "model_name": CONFIG.gradium_model,
+            "voice_id": CONFIG.gradium_voice_id,
+            "output_format": "pcm",
+        }))
+        await self.log("tts: connected, setup sent")
+        self.reader = asyncio.create_task(self._read())
+
+    async def send_word(self, word: str, source: str):
+        await self.ws.send(json.dumps({"type": "text", "text": word}))
+        self.words_sent += 1
+        if self.words_sent == 1:
+            await self.log(f"tts: first word sent ({source}): {word!r}")
+
+    async def finish(self):
+        await self.ws.send(json.dumps({"type": "end_of_stream"}))
+        await self.log(f"tts: end_of_stream sent ({self.words_sent} words total)")
+        await self.reader
+
+    async def close(self):
+        if self.reader is not None and not self.reader.done():
+            self.reader.cancel()
+        if self.ws is not None:
+            await self.ws.close()
+
+    async def _read(self):
+        async for raw in self.ws:
+            msg = json.loads(raw)
+            kind = msg.get("type")
+            if kind == "audio":
+                if self.first_audio:
+                    self.first_audio = False
+                    await self.log(f"tts: first audio chunk received ({self.words_sent} words sent so far)")
+                await self.emit("audio", {"audio": msg["audio"], "start_s": msg.get("start_s"), "stop_s": msg.get("stop_s")})
+            elif kind == "ready":
+                await self.log(f"tts: ready (request_id={msg.get('request_id')}, sample_rate={msg.get('sample_rate')})")
+            elif kind == "end_of_stream":
+                await self.log("tts: end_of_stream received")
+                return
+            elif kind == "error":
+                await self.emit("error", {"message": f"Gradium: {msg.get('message')} ({msg.get('code')})"})
+                return
+
+
+async def stream_cloud_continuation(user_text: str, prefix_text: str):
     client = STATE["openai"]
     if client is None:
-        yield sse_event("error", {"message": "OPENAI_API_KEY is not configured on the server."})
-        return
-
-    yield sse_event("local_prefix", {"text": prefix_text})
+        raise RuntimeError("OPENAI_API_KEY is not configured on the server.")
 
     prompt = (
         f"User question:\n{user_text}\n\n"
@@ -237,38 +326,18 @@ async def stream_cloud_continuation(user_text: str, prefix_text: str) -> AsyncGe
         "Do not repeat the prefix. Start naturally from the next token onward."
     )
 
-    def _sync_stream():
-        return client.responses.create(
-            model=CONFIG.openai_model,
-            input=[
-                {"role": "system", "content": CONFIG.cloud_system_prompt},
-                {"role": "user", "content": prompt},
-            ],
-            max_output_tokens=CONFIG.cloud_max_output_tokens,
-            stream=True,
-        )
-
-    stream = await asyncio.to_thread(_sync_stream)
-
-    started = time.perf_counter()
-    full = ""
-    try:
-        for event in stream:
-            event_type = getattr(event, "type", "")
-            if event_type == "response.output_text.delta":
-                delta = getattr(event, "delta", "") or ""
-                full += delta
-                yield sse_event("cloud_delta", {"text": delta})
-            elif event_type == "response.completed":
-                yield sse_event(
-                    "done",
-                    {
-                        "cloud_text": full,
-                        "cloud_latency_ms": int((time.perf_counter() - started) * 1000),
-                    },
-                )
-    except Exception as e:
-        yield sse_event("error", {"message": str(e)})
+    stream = await client.responses.create(
+        model=CONFIG.openai_model,
+        input=[
+            {"role": "system", "content": CONFIG.cloud_system_prompt},
+            {"role": "user", "content": prompt},
+        ],
+        max_output_tokens=CONFIG.cloud_max_output_tokens,
+        stream=True,
+    )
+    async for event in stream:
+        if getattr(event, "type", "") == "response.output_text.delta":
+            yield getattr(event, "delta", "") or ""
 
 
 # -----------------------------
@@ -284,9 +353,101 @@ def health():
         "ok": True,
         "loaded": STATE["loaded"],
         "openai_configured": STATE["openai"] is not None,
+        "gradium_configured": bool(CONFIG.gradium_api_key),
         "prefix_words": CONFIG.prefix_words,
         "openai_model": CONFIG.openai_model,
     }
+
+
+async def run_pipeline(msg: str, out: asyncio.Queue):
+    t0 = time.perf_counter()
+
+    def ms() -> float:
+        return round((time.perf_counter() - t0) * 1000, 1)
+
+    async def emit(event: str, data: dict):
+        await out.put(sse_event(event, data))
+
+    async def log(text: str):
+        await emit("debug", {"t_ms": ms(), "msg": text})
+
+    tts = GradiumTTS(emit, log)
+    # Connect to Gradium while the local model is generating.
+    tts_ready = asyncio.create_task(tts.start())
+
+    try:
+        # --- Local micro LM: stream words to UI and TTS as soon as they are complete.
+        loop = asyncio.get_running_loop()
+        local_q: asyncio.Queue = asyncio.Queue()
+
+        def on_text(decoded: str):
+            loop.call_soon_threadsafe(local_q.put_nowait, decoded)
+
+        def run_local():
+            try:
+                return generate_local_prefix(msg, on_text)
+            finally:
+                loop.call_soon_threadsafe(local_q.put_nowait, None)
+
+        await log("local: generation started")
+        local_task = asyncio.create_task(asyncio.to_thread(run_local))
+        shown = ""
+        tts_words: List[str] = []
+        while (decoded := await local_q.get()) is not None:
+            if not shown:
+                await log("local: first token")
+            delta = decoded[len(shown):] if decoded.startswith(shown) else ""
+            shown = decoded
+            if delta:
+                await emit("local_delta", {"text": delta})
+            complete = decoded.split() if decoded[-1:].isspace() else decoded.split()[:-1]
+            for word in complete[len(tts_words):CONFIG.prefix_words]:
+                tts_words.append(word)
+                await tts_ready
+                await tts.send_word(word, "local")
+        local = await local_task
+        await log(f"local: done ({local['local_words']} words)")
+
+        await emit("meta", {
+            "first_token_ms": round(local["first_token_ms"], 2),
+            "raw_local_text": local["raw_local_text"],
+            "prefix_words": CONFIG.prefix_words,
+            "cloud_model": CONFIG.openai_model,
+        })
+        await emit("local_prefix", {"text": local["prefix_text"]})
+
+        # The last prefix word was still open while streaming; send whatever is left.
+        await tts_ready
+        for word in local["prefix_text"].split()[len(tts_words):]:
+            await tts.send_word(word, "local")
+
+        # --- Cloud LLM: continue the same TTS session.
+        await log("cloud: request sent")
+        chunker = WordChunker()
+        full = ""
+        cloud_started = time.perf_counter()
+        async for delta in stream_cloud_continuation(msg, local["prefix_text"]):
+            if not full:
+                await log("cloud: first delta")
+            full += delta
+            await emit("cloud_delta", {"text": delta})
+            for word in chunker.feed(delta):
+                await tts.send_word(word, "cloud")
+        for word in chunker.flush():
+            await tts.send_word(word, "cloud")
+        await log("cloud: done")
+        await emit("done", {
+            "cloud_text": full,
+            "cloud_latency_ms": int((time.perf_counter() - cloud_started) * 1000),
+        })
+
+        await tts.finish()
+    except Exception as e:
+        await emit("error", {"message": str(e)})
+    finally:
+        tts_ready.cancel()
+        await tts.close()
+        await out.put(None)
 
 
 @app.post("/api/chat/stream")
@@ -295,22 +456,14 @@ async def chat_stream(req: ChatRequest):
     if not msg:
         raise HTTPException(status_code=400, detail="message is empty")
 
-    try:
-        local = await asyncio.to_thread(generate_local_prefix, msg)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"local generation failed: {e}")
+    out: asyncio.Queue = asyncio.Queue()
+    task = asyncio.create_task(run_pipeline(msg, out))
 
     async def event_gen():
-        yield sse_event(
-            "meta",
-            {
-                "first_token_ms": round(local["first_token_ms"], 2),
-                "raw_local_text": local["raw_local_text"],
-                "prefix_words": CONFIG.prefix_words,
-                "cloud_model": CONFIG.openai_model,
-            },
-        )
-        async for chunk in stream_cloud_continuation(msg, local["prefix_text"]):
-            yield chunk
+        try:
+            while (chunk := await out.get()) is not None:
+                yield chunk
+        finally:
+            task.cancel()
 
     return StreamingResponse(event_gen(), media_type="text/event-stream")
