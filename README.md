@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Added in this fork:** spoken answers via [Gradium](https://gradium.ai) text-to-speech. The local and cloud model's words share one voice stream, a pre-rendered "Hmmm." covers the startup delay, and the demo UI now has a Stop button and a timing console. See [Voice output](#voice-output).
+
 # Micro Language Models Enable Instant Responses
 
 # 🎉 We have been accepted to EMNLP 2026 main conference!
