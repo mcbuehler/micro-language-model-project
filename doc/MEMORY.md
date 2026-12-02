@@ -1,0 +1,5 @@
+- [Commit after each change](commit-after-each-change.md) — commit every change locally, never push; skip the .pth, pycache, .env
+- [Voice demo handoff](voice-demo-handoff.md) — state of the Swen+GPT-4o+Gradium voice demo, decisions (no flush, Hmmm filler), open ideas
+- [Gradium TTS behavior](gradium-tts-behavior.md) — measured quirks: waits for context, flush inserts silence, loose timestamps, connect cost
+- [Sandbox run notes](sandbox-run-notes.md) — ports 8888/3001, start/restart commands, pkill self-kill pitfall, uv install
+- [Memory location](memory-location.md) — memory lives only in this doc/ folder and gets committed; never write it elsewhere
